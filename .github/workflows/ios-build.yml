@@ -1,0 +1,100 @@
+name: Build Metro-iOS (TrollStore IPA)
+
+on:
+  push:
+    branches: [ main, dev ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, dev ]
+  workflow_dispatch:
+
+jobs:
+  test-simulator:
+    name: Validate & Unit Tests (iOS Simulator)
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Lint Localization Strings
+        run: |
+          plutil -lint Metro/Resources/en.lproj/Localizable.strings
+          plutil -lint Metro/Resources/vi.lproj/Localizable.strings
+          plutil -lint Metro/Resources/en.lproj/InfoPlist.strings
+          plutil -lint Metro/Resources/vi.lproj/InfoPlist.strings
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Resolve Swift Packages
+        run: xcodebuild -resolvePackageDependencies -project Metro.xcodeproj -scheme Metro
+
+      - name: Run Unit Tests on iOS Simulator
+        run: |
+          SIM_UDID=$(xcrun simctl list devices available iPhone | grep -m1 -oE '[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}')
+          echo "Using Simulator UDID: $SIM_UDID"
+          xcodebuild test \
+            -project Metro.xcodeproj \
+            -scheme Metro \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+  build-trollstore-ipa:
+    name: Build TrollStore IPA (iphoneos Release)
+    runs-on: macos-15-intel
+    needs: test-simulator
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen & ldid
+        run: brew install xcodegen ldid
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build Release App (iphoneos, unsigned)
+        run: |
+          xcodebuild build \
+            -project Metro.xcodeproj \
+            -scheme Metro \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Package TrollStore & Unsigned IPAs
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/Metro.app"
+          test -d "$APP_PATH"
+
+          # 1. Secondary: Raw unsigned IPA (AltStore / SideStore / Sideloadly)
+          rm -rf Payload Metro-iOS-unsigned.ipa Metro-iOS-trollstore.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qr9 Metro-iOS-unsigned.ipa Payload
+
+          # 2. Primary: TrollStore fake-signed IPA using ldid
+          if [ -d "Payload/Metro.app/Frameworks" ]; then
+            find Payload/Metro.app/Frameworks -type f \( -name "*.dylib" -o -perm +111 \) -exec ldid -S {} \;
+          fi
+          ldid -S Payload/Metro.app/Metro
+          zip -qr9 Metro-iOS-trollstore.ipa Payload
+
+          ls -lh Metro-iOS-trollstore.ipa Metro-iOS-unsigned.ipa
+
+      - name: Upload TrollStore IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Metro-iOS-TrollStore-IPA
+          path: |
+            Metro-iOS-trollstore.ipa
+            Metro-iOS-unsigned.ipa
+          retention-days: 30

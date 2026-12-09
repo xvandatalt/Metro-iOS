@@ -1,0 +1,90 @@
+name: Metro
+options:
+  bundleIdPrefix: io.github.xvandatalt
+  deploymentTarget:
+    iOS: "15.0"
+  developmentLanguage: en
+  knownRegions:
+    - en
+    - vi
+  xcodeVersion: "15.0"
+  generateEmptyDirectories: true
+
+packages:
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    from: 0.9.19
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    MARKETING_VERSION: "26.09.26"
+    CURRENT_PROJECT_VERSION: "260926"
+    ENABLE_BITCODE: NO
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MACCATALYST: NO
+
+targets:
+  Metro:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Metro
+        excludes:
+          - "**/*.md"
+          - "App/Info.plist"
+    info:
+      path: Metro/App/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.xvandatalt.metro
+        PRODUCT_NAME: Metro
+        INFOPLIST_FILE: Metro/App/Info.plist
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGNING_ALLOWED: NO
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+    dependencies:
+      - package: ZIPFoundation
+      - sdk: libsqlite3.tbd
+      - sdk: AVFoundation.framework
+      - sdk: MediaPlayer.framework
+      - sdk: CoreText.framework
+      - sdk: Accelerate.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: PhotosUI.framework
+      - sdk: WebKit.framework
+
+  MetroTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: MetroTests
+    dependencies:
+      - target: Metro
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.xvandatalt.metro.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Metro.app/Metro"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGNING_ALLOWED: NO
+
+schemes:
+  Metro:
+    build:
+      targets:
+        Metro: all
+        MetroTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - MetroTests
+    archive:
+      config: Release
