@@ -9,8 +9,8 @@ on:
   workflow_dispatch:
 
 jobs:
-  test-simulator:
-    name: Validate & Unit Tests (iOS Simulator)
+  test-and-build-ipa:
+    name: Test & Build TrollStore IPA (macos-15-intel)
     runs-on: macos-15-intel
     steps:
       - name: Checkout repository
@@ -23,13 +23,12 @@ jobs:
           plutil -lint Metro/Resources/en.lproj/InfoPlist.strings
           plutil -lint Metro/Resources/vi.lproj/InfoPlist.strings
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install XcodeGen & ldid
+        run: brew install xcodegen ldid
 
-      - name: Generate Xcode Project
+      - name: Generate Xcode Project & Verify Info.plist
         run: |
           xcodegen generate
-          # Verify Info.plist was preserved intact (UIBackgroundModes: audio & UIFileSharingEnabled)
           BG_MODE=$(plutil -extract UIBackgroundModes.0 raw Metro/App/Info.plist)
           echo "Verified UIBackgroundModes[0] = $BG_MODE"
           test "$BG_MODE" = "audio"
@@ -51,28 +50,6 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO
 
-  build-trollstore-ipa:
-    name: Build TrollStore IPA (iphoneos Release)
-    runs-on: macos-15-intel
-    needs: test-simulator
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install XcodeGen & ldid
-        run: brew install xcodegen ldid
-
-      - name: Generate Xcode Project
-        run: |
-          xcodegen generate
-          # Verify Info.plist was preserved intact (UIBackgroundModes: audio & UIFileSharingEnabled)
-          BG_MODE=$(plutil -extract UIBackgroundModes.0 raw Metro/App/Info.plist)
-          echo "Verified UIBackgroundModes[0] = $BG_MODE"
-          test "$BG_MODE" = "audio"
-          FILE_SHARING=$(plutil -extract UIFileSharingEnabled raw Metro/App/Info.plist)
-          echo "Verified UIFileSharingEnabled = $FILE_SHARING"
-          test "$FILE_SHARING" = "true"
-
       - name: Build Release App (iphoneos, unsigned)
         run: |
           xcodebuild build \
@@ -90,6 +67,10 @@ jobs:
         run: |
           APP_PATH="build/Build/Products/Release-iphoneos/Metro.app"
           test -d "$APP_PATH"
+          # Verify bundled Info.plist inside Metro.app contains UIBackgroundModes=audio
+          APP_BG=$(plutil -extract UIBackgroundModes.0 raw "$APP_PATH/Info.plist")
+          echo "Verified bundled Metro.app Info.plist UIBackgroundModes[0] = $APP_BG"
+          test "$APP_BG" = "audio"
 
           # 1. Secondary: Raw unsigned IPA (AltStore / SideStore / Sideloadly)
           rm -rf Payload Metro-iOS-unsigned.ipa Metro-iOS-trollstore.ipa
