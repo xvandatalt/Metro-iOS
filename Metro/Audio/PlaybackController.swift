@@ -72,6 +72,7 @@ final class PlaybackController: ObservableObject, MetroAudioEngineDelegate {
 
     private init() {
         engine.delegate = self
+        UIApplication.shared.beginReceivingRemoteControlEvents()
         setupRemoteCommandCenter()
         startProgressTimer()
         restoreModes()
@@ -368,6 +369,13 @@ final class PlaybackController: ObservableObject, MetroAudioEngineDelegate {
 
     nonisolated func audioEngineDidFinishCurrentTrack() {
         Task { @MainActor in
+            var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+            bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "MetroTrackTransition") {
+                if bgTaskId != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskId)
+                    bgTaskId = .invalid
+                }
+            }
             if let song = currentSong {
                 positionStore.clearResumePosition(songPath: song.dataPath)
             }
@@ -375,9 +383,15 @@ final class PlaybackController: ObservableObject, MetroAudioEngineDelegate {
                 pendingQuitAfterCurrentSong = false
                 isPlaying = false
                 updateNowPlayingInfo()
-                return
+            } else {
+                playNextTrack(force: false)
             }
-            playNextTrack(force: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                if bgTaskId != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskId)
+                    bgTaskId = .invalid
+                }
+            }
         }
     }
 
@@ -478,11 +492,13 @@ final class PlaybackController: ObservableObject, MetroAudioEngineDelegate {
     }
 
     private func startProgressTimer() {
-        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.tickProgress()
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        progressTimer = timer
     }
 
     private func tickProgress() {

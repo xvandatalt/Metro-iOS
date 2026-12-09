@@ -58,6 +58,14 @@ struct AlbumCoverDisplayView: View {
                 )
             } else {
                 styledArtwork
+                    .id(song.id)
+                    .scaleEffect(playback.isPlaying ? 1.0 : 0.93)
+                    .animation(.spring(response: 0.42, dampingFraction: 0.76), value: playback.isPlaying)
+                    .transition(.asymmetric(
+                        insertion: .opacity.combined(with: .scale(scale: 0.95)),
+                        removal: .opacity.combined(with: .scale(scale: 0.95))
+                    ))
+                    .animation(.easeInOut(duration: 0.26), value: song.id)
                     .overlay(
                         Group {
                             if showOverLyrics, let synced = playback.currentLyrics.synchronized {
@@ -279,15 +287,19 @@ struct PlayerToolbarRow: View {
             }
 
             Button {
-                library.toggleFavorite(song)
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.52)) {
+                    library.toggleFavorite(song)
+                }
             } label: {
                 let fav = library.isFavorite(song)
                 Image(systemName: fav ? "heart.fill" : "heart")
                     .font(.system(size: 18))
                     .foregroundColor(fav ? activeColor : iconColor)
+                    .scaleEffect(fav ? 1.18 : 1.0)
+                    .animation(.spring(response: 0.28, dampingFraction: 0.5), value: fav)
                     .frame(width: 42, height: 44)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MetroPressableStyle(scale: 0.85))
 
             if showQueueButton {
                 Button(action: actions.onOpenQueue) {

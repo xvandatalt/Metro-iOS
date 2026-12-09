@@ -152,4 +152,24 @@ final class MetroCoreTests: XCTestCase {
         let adjusted = darkFg.adjustedForContrast(against: bg, minContrast: 4.5)
         XCTAssertGreaterThanOrEqual(UIColor.contrastRatio(adjusted, bg), 4.5)
     }
+
+    // MARK: - Localization Completeness (Zero Raw Keys)
+
+    func testSettingsAndCoreKeysAreLocalizedInEnglishAndVietnamese() {
+        let keysToVerify = [
+            "close", "cancel", "look_and_feel", "look_and_feel_summary",
+            "personalize_summary", "images", "images_summary", "audio", "audio_summary",
+            "others_summary", "welcome_itunes_title", "welcome_documents_title",
+            "spotify", "youtube_music", "playing_queue", "history_label"
+        ]
+        for lang in ["en", "vi"] {
+            LocalizationManager.shared.languageCode = lang
+            for key in keysToVerify {
+                let resolved = LocalizationManager.shared.string(key)
+                XCTAssertNotEqual(resolved, key, "Missing '\(key)' in '\(lang)' localization")
+                XCTAssertFalse(resolved.isEmpty, "Empty '\(key)' in '\(lang)' localization")
+            }
+        }
+        LocalizationManager.shared.languageCode = "auto"
+    }
 }

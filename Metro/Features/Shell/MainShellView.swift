@@ -21,6 +21,7 @@ struct MainShellView: View {
     @EnvironmentObject var fontManager: CustomFontManager
     @Environment(\.colorScheme) var colorScheme
 
+    @Namespace private var tabNavNamespace
     @State private var selectedTab: LibraryCategory = .home
     @State private var navStack: [MainNavigationRoute] = []
     @State private var isPlayerExpanded: Bool = false
@@ -147,18 +148,29 @@ struct MainShellView: View {
             let miniHeight: CGFloat = hasActiveSong ? 56 : 0
 
             ZStack(alignment: .bottom) {
-                // 1. Main Content (Root Tab OR Detail Route)
-                VStack(spacing: 0) {
-                    if let currentRoute = navStack.last {
-                        detailRouteView(currentRoute)
-                    } else {
+                // 1. Main Content (Root Tab OR Detail Route with smooth slide transition)
+                ZStack {
+                    VStack(spacing: 0) {
                         if selectedTab != .search {
                             topAppBar
                         }
                         activeTabBody
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .id(selectedTab)
+                            .transition(.opacity.animation(.easeInOut(duration: 0.18)))
+                    }
+
+                    if let currentRoute = navStack.last {
+                        detailRouteView(currentRoute)
+                            .background(theme.surface.ignoresSafeArea())
+                            .transition(.asymmetric(
+                                insertion: .move(edge: .trailing).combined(with: .opacity),
+                                removal: .move(edge: .trailing).combined(with: .opacity)
+                            ))
+                            .zIndex(5)
                     }
                 }
+                .animation(.spring(response: 0.34, dampingFraction: 0.86), value: navStack.count)
                 .padding(.bottom, bottomNavHeight + miniHeight)
                 .background(theme.surface.ignoresSafeArea())
 
@@ -217,7 +229,7 @@ struct MainShellView: View {
                         .background(Color.black.opacity(0.84))
                         .clipShape(Capsule())
                         .padding(.bottom, bottomNavHeight + miniHeight + 16)
-                        .transition(.opacity)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                         .zIndex(30)
                 }
             }
@@ -597,14 +609,16 @@ struct MainShellView: View {
         }
     }
 
-    // MARK: - Bottom Navigation Bar
+    // MARK: - Bottom Navigation Bar (Animated Matched-Geometry Material 3 Pill)
 
     private var bottomNavigationBar: some View {
         HStack(spacing: 0) {
             ForEach(visibleTabs, id: \.self) { category in
                 let selected = (selectedTab == category)
                 Button {
-                    selectedTab = category
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.80)) {
+                        selectedTab = category
+                    }
                     prefs.lastUsedTab = category
                 } label: {
                     VStack(spacing: 4) {
@@ -612,11 +626,14 @@ struct MainShellView: View {
                             if selected {
                                 Capsule()
                                     .fill(theme.activeIndicatorPill)
+                                    .matchedGeometryEffect(id: "activeTabPill", in: tabNavNamespace)
                                     .frame(width: 56, height: 30)
                             }
                             Image(systemName: category.systemImage)
                                 .font(.system(size: 18, weight: selected ? .semibold : .regular))
                                 .foregroundColor(selected ? theme.accent : theme.textSecondary)
+                                .scaleEffect(selected ? 1.08 : 0.96)
+                                .animation(.spring(response: 0.28, dampingFraction: 0.72), value: selected)
                         }
                         .frame(height: 30)
 

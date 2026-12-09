@@ -36,13 +36,12 @@ targets:
         excludes:
           - "**/*.md"
           - "App/Info.plist"
-    info:
-      path: Metro/App/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.xvandatalt.metro
         PRODUCT_NAME: Metro
         INFOPLIST_FILE: Metro/App/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
         CODE_SIGN_STYLE: Manual
         CODE_SIGNING_REQUIRED: NO
         CODE_SIGNING_ALLOWED: NO

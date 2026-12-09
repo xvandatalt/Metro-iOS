@@ -32,10 +32,15 @@ struct SongRowView: View {
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(song.title)
-                    .font(CustomFontManager.shared.font(size: 14, weight: .medium))
-                    .foregroundColor(isPlaying ? theme.accent : theme.textPrimary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    if isPlaying {
+                        PlayingEqualizerIndicator(isPlaying: true, color: theme.accent)
+                    }
+                    Text(song.title)
+                        .font(CustomFontManager.shared.font(size: 14, weight: isPlaying ? .semibold : .medium))
+                        .foregroundColor(isPlaying ? theme.accent : theme.textPrimary)
+                        .lineLimit(1)
+                }
                 Text(song.artistName)
                     .font(CustomFontManager.shared.font(size: 12))
                     .foregroundColor(theme.textSecondary)
@@ -323,7 +328,7 @@ struct ShuffleFABOverlay: View {
                         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .shadow(color: .black.opacity(0.22), radius: 6, x: 0, y: 3)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(MetroPressableStyle(scale: 0.90))
                 .padding(.trailing, 16)
                 .padding(.bottom, 16)
             }

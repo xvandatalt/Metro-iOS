@@ -15,6 +15,9 @@ struct MiniPlayerView: View {
                 SongArtworkView(song: song, cornerRadius: 6, size: CGSize(width: 120, height: 120))
                     .frame(width: 40, height: 40)
                     .padding(.leading, 12)
+                    .id(song.id)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                    .animation(.spring(response: 0.3, dampingFraction: 0.8), value: song.id)
 
                 // Single-line "title • artist" with primary & secondary text styling
                 HStack(spacing: 4) {

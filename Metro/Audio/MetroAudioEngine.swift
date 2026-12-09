@@ -62,12 +62,21 @@ final class MetroAudioEngine {
     }
 
     private func setupAudioSession() {
+        activateAudioSession()
+    }
+
+    func activateAudioSession() {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
             try session.setActive(true)
         } catch {
-            // Ignored on simulator where audio hardware may be unavailable
+            do {
+                try session.setCategory(.playback, mode: .default)
+                try session.setActive(true)
+            } catch {
+                // Ignored on simulator without audio hardware
+            }
         }
     }
 
@@ -115,6 +124,7 @@ final class MetroAudioEngine {
         currentTrackGeneration &+= 1
         let gen = currentTrackGeneration
 
+        activateAudioSession()
         let prefs = PreferencesStore.shared
         currentReplayGain = ReplayGainUtil.shared.multiplier(for: song, mode: prefs.replayGainMode)
         applySpeedPitch(speed: prefs.playbackSpeed, pitch: prefs.playbackPitch)
@@ -181,6 +191,8 @@ final class MetroAudioEngine {
             stopAVPlayer()
             let item = AVPlayerItem(url: url)
             let player = AVPlayer(playerItem: item)
+            player.automaticallyWaitsToMinimizeStalling = false
+            player.preventsDisplaySleepDuringVideoPlayback = false
             player.volume = effectiveVolume
             avPlayer = player
 
@@ -208,6 +220,7 @@ final class MetroAudioEngine {
     }
 
     func play() {
+        activateAudioSession()
         let prefs = PreferencesStore.shared
         if isUsingAVPlayer {
             avPlayer?.volume = effectiveVolume
@@ -486,6 +499,19 @@ final class MetroAudioEngine {
             name: AVAudioSession.routeChangeNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleMediaServicesReset(_:)),
+            name: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleMediaServicesReset(_ notification: Notification) {
+        DispatchQueue.main.async {
+            self.activateAudioSession()
+            self.ensureEngineRunning()
+        }
     }
 
     @objc private func handleInterruption(_ notification: Notification) {

@@ -56,6 +56,39 @@ struct MetroSlider: View {
     }
 }
 
+/// Tactile Material 3 spring press style for buttons, FABs, and interactive cards.
+struct MetroPressableStyle: ButtonStyle {
+    var scale: CGFloat = 0.94
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? scale : 1.0)
+            .opacity(configuration.isPressed ? 0.88 : 1.0)
+            .animation(.spring(response: 0.24, dampingFraction: 0.72), value: configuration.isPressed)
+    }
+}
+
+/// Animated 3-bar equalizer indicator displayed on the currently playing track row.
+struct PlayingEqualizerIndicator: View {
+    let isPlaying: Bool
+    let color: Color
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !isPlaying)) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate
+            HStack(alignment: .bottom, spacing: 2.5) {
+                ForEach(0..<3, id: \.self) { i in
+                    let wave = isPlaying ? (0.32 + 0.68 * abs(sin(t * (4.2 + Double(i) * 1.4) + Double(i) * 1.1))) : 0.28
+                    Capsule()
+                        .fill(color)
+                        .frame(width: 3, height: max(4, 15 * CGFloat(wave)))
+                }
+            }
+            .frame(width: 15, height: 15, alignment: .bottom)
+        }
+    }
+}
+
 /// Material 3 Play/Pause FAB respecting `circle_play_button` (false = MD3 rounded square, true = circle).
 struct MetroPlayFAB: View {
     let isPlaying: Bool
@@ -75,8 +108,9 @@ struct MetroPlayFAB: View {
                 .background(backgroundColor)
                 .clipShape(RoundedRectangle(cornerRadius: isCircular ? size / 2 : 16, style: .continuous))
                 .shadow(color: .black.opacity(0.18), radius: 6, x: 0, y: 3)
+                .animation(.spring(response: 0.28, dampingFraction: 0.72), value: isPlaying)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MetroPressableStyle(scale: 0.90))
     }
 }
 
@@ -111,7 +145,7 @@ struct MetroOutlinedActionButton: View {
                     .stroke(accentColor, lineWidth: 1.25)
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MetroPressableStyle(scale: 0.96))
     }
 }
 
@@ -134,7 +168,7 @@ struct MetroFilledButton: View {
                 .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         }
         .disabled(!isEnabled)
-        .buttonStyle(.plain)
+        .buttonStyle(MetroPressableStyle(scale: 0.96))
     }
 }
 
@@ -155,13 +189,16 @@ struct CircularProgressPlayButton: View {
                     .trim(from: 0, to: CGFloat(max(0, min(1, progress))))
                     .stroke(accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                     .rotationEffect(.degrees(-90))
+                    .animation(.linear(duration: 0.22), value: progress)
                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(iconColor)
+                    .scaleEffect(isPlaying ? 1.0 : 0.95)
+                    .animation(.spring(response: 0.25, dampingFraction: 0.7), value: isPlaying)
             }
             .frame(width: 38, height: 38)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MetroPressableStyle(scale: 0.88))
     }
 }
 
@@ -205,7 +242,9 @@ struct SongArtworkView: View {
         DispatchQueue.global(qos: .userInitiated).async {
             let loaded = ArtworkPaletteExtractor.shared.artwork(for: song, targetSize: size)
             DispatchQueue.main.async {
-                self.image = loaded
+                withAnimation(.easeIn(duration: 0.2)) {
+                    self.image = loaded
+                }
             }
         }
     }

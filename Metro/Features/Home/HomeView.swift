@@ -15,6 +15,7 @@ struct HomeView: View {
     let onNavigateDetailList: (DetailListType) -> Void
 
     @State private var showingUserInfo = false
+    @State private var refreshSpinAngle: Double = 0
 
     private var displayUserName: String {
         prefs.userName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -189,7 +190,7 @@ struct HomeView: View {
             .background(theme.elevatedAccentSurface)
             .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MetroPressableStyle(scale: 0.95))
     }
 
     // MARK: - Suggestions Mosaic (`item_suggestions.xml`)
@@ -203,14 +204,18 @@ struct HomeView: View {
                     .foregroundColor(theme.textPrimary)
                 Spacer()
                 Button {
-                    library.refreshSuggestionsAndHome()
+                    withAnimation(.spring(response: 0.5, dampingFraction: 0.7)) {
+                        refreshSpinAngle += 360
+                        library.refreshSuggestionsAndHome()
+                    }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundColor(theme.accent)
+                        .rotationEffect(.degrees(refreshSpinAngle))
                         .padding(6)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(MetroPressableStyle(scale: 0.86))
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
@@ -275,7 +280,7 @@ struct HomeView: View {
             SongArtworkView(song: song, cornerRadius: 16, size: CGSize(width: 240, height: 240))
                 .frame(width: size, height: size)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MetroPressableStyle(scale: 0.94))
     }
 
     // MARK: - Dynamic Horizontal Home Sections
