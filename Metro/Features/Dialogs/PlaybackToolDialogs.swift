@@ -231,8 +231,8 @@ struct BookmarksDialog: View {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button(l10n.string("close")) { presentationMode.wrappedValue.dismiss() }
                 }
-                if !trackBookmarks.isEmpty {
-                    ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    if !trackBookmarks.isEmpty {
                         Button(l10n.string("action_clear", fallback: "Clear")) {
                             store.clearBookmarks(for: song.dataPath)
                         }
