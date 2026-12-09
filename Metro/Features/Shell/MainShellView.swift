@@ -1,9 +1,18 @@
 import SwiftUI
 
+enum MainNavigationRoute: Equatable {
+    case album(Album)
+    case artist(Artist)
+    case playlist(Int64)
+    case genre(Genre)
+    case detailList(DetailListType)
+}
+
 /// Main Application Shell mirroring Metro Android `MainActivity` + `AbsSlidingMusicPanelActivity`:
-/// - Active tab container (`Home`, `Songs`, `Albums`, `Artists`, `Playlists`, `Genres`, `Folders`, `Search`)
+/// - All 8 configurable tabs (`Home`, `Songs`, `Albums`, `Artists`, `Playlists`, `Genres`, `Folders`, `Search`)
+/// - In-shell detail navigation stack (hiding Bottom Nav while keeping Mini-Player pinned at bottom!)
 /// - Sliding Now Playing Panel with exact alpha crossfade physics (`miniPlayer = 1 - p/0.2`, `player = (p-0.2)/0.2`)
-/// - Material 3 `TintedBottomNavigationView` (80pt height, active pill `accent @ 14%`, hides in One-Tab mode)
+/// - Material 3 `TintedBottomNavigationView` (68pt height, active pill `accent @ 14%`, hides in One-Tab mode)
 struct MainShellView: View {
     @EnvironmentObject var prefs: PreferencesStore
     @EnvironmentObject var library: LibraryStore
@@ -12,11 +21,21 @@ struct MainShellView: View {
     @Environment(\.colorScheme) var colorScheme
 
     @State private var selectedTab: LibraryCategory = .home
+    @State private var navStack: [MainNavigationRoute] = []
     @State private var isPlayerExpanded: Bool = false
     @State private var playerDragOffset: CGFloat = 0
-    @State private var showingSearchSheet: Bool = false
-    @State private var showingSettingsSheet: Bool = false
-    @State private var showingQueueSheet: Bool = false
+
+    // Sheets & Dialogs
+    @State private var showingSearchSheet = false
+    @State private var showingSettingsSheet = false
+    @State private var showingQueueSheet = false
+    @State private var showingCreatePlaylist = false
+    @State private var showingImportPlaylist = false
+    @State private var songsForAddToPlaylist: [Song]?
+    @State private var detailSong: Song?
+    @State private var shareSong: Song?
+    @State private var tagEditorSong: Song?
+    @State private var toastMessage: String?
 
     private var theme: MetroThemeColors {
         let dynamicPalette = prefs.isMaterialYou ? playback.currentPalette : nil
@@ -31,8 +50,52 @@ struct MainShellView: View {
         visibleTabs.count <= 1
     }
 
+    private var showBottomNav: Bool {
+        !isOneTabMode && navStack.isEmpty
+    }
+
     private var hasActiveSong: Bool {
         playback.currentSong != nil
+    }
+
+    private var songMenuActions: SongMenuActions {
+        SongMenuActions(
+            onPlayNext: { playback.playNext([$0]) },
+            onEnqueue: { playback.enqueue([$0]) },
+            onAddToPlaylist: { songsForAddToPlaylist = $0 },
+            onGoToAlbum: { song in
+                if let alb = library.albums.first(where: { $0.id == song.albumId }) {
+                    navStack.append(.album(alb))
+                }
+            },
+            onGoToArtist: { song in
+                if let art = library.artists.first(where: { $0.id == song.artistId || $0.name == song.artistName }) {
+                    navStack.append(.artist(art))
+                }
+            },
+            onShare: { shareSong = $0 },
+            onShowDetails: { detailSong = $0 },
+            onTagEditor: { tagEditorSong = $0 },
+            onBlacklistFolder: { song in
+                let folder = (song.dataPath as NSString).deletingLastPathComponent
+                if !folder.isEmpty {
+                    MetroDatabase.shared.addBlacklistPath(folder)
+                    library.rescan()
+                    showToast(l10n.string("added_to_blacklist", fallback: "Folder added to blacklist"))
+                }
+            },
+            onHideSong: { song in
+                library.hideSong(song)
+                showToast(l10n.string("song_hidden_from_library", fallback: "Song hidden from your library"))
+            },
+            onDeleteSong: { song in
+                if library.deleteSandboxSong(song) {
+                    showToast(l10n.string("deleted_x_songs", fallback: "Deleted song"))
+                } else {
+                    showToast(l10n.string("itunes_readonly_notice"))
+                }
+            }
+        )
     }
 
     var body: some View {
@@ -47,24 +110,26 @@ struct MainShellView: View {
             }()
             let miniAlpha = Double(max(0, min(1, 1.0 - (progress / 0.2))))
             let playerAlpha = Double(max(0, min(1, (progress - 0.2) / 0.2)))
-            let bottomNavHeight: CGFloat = isOneTabMode ? 0 : 68
+            let bottomNavHeight: CGFloat = showBottomNav ? 68 : 0
             let miniHeight: CGFloat = hasActiveSong ? 56 : 0
 
             ZStack(alignment: .bottom) {
-                // 1. Main Tab Content Area
-                NavigationView {
-                    VStack(spacing: 0) {
-                        topAppBar
+                // 1. Main Content (Root Tab OR Detail Route)
+                VStack(spacing: 0) {
+                    if let currentRoute = navStack.last {
+                        detailRouteView(currentRoute)
+                    } else {
+                        if selectedTab != .search {
+                            topAppBar
+                        }
                         activeTabBody
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .padding(.bottom, bottomNavHeight + miniHeight)
-                    .background(theme.surface.ignoresSafeArea())
-                    .navigationBarHidden(true)
                 }
-                .navigationViewStyle(.stack)
+                .padding(.bottom, bottomNavHeight + miniHeight)
+                .background(theme.surface.ignoresSafeArea())
 
-                // 2. Collapsed Mini-Player anchored right above Bottom Nav
+                // 2. Collapsed Mini-Player anchored directly above Bottom Nav (or bottom edge on Detail views)
                 if hasActiveSong && !isPlayerExpanded {
                     MiniPlayerView(theme: theme) {
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
@@ -77,7 +142,7 @@ struct MainShellView: View {
                 }
 
                 // 3. Material 3 Tinted Bottom Navigation Bar
-                if !isOneTabMode {
+                if showBottomNav {
                     bottomNavigationBar
                         .offset(y: progress * 160)
                         .opacity(Double(max(0, 1.0 - progress)))
@@ -123,6 +188,20 @@ struct MainShellView: View {
                     )
                     .zIndex(20)
                 }
+
+                // Toast feedback overlay
+                if let toast = toastMessage {
+                    Text(toast)
+                        .font(CustomFontManager.shared.font(size: 13, weight: .medium))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(Color.black.opacity(0.84))
+                        .clipShape(Capsule())
+                        .padding(.bottom, bottomNavHeight + miniHeight + 16)
+                        .transition(.opacity)
+                        .zIndex(30)
+                }
             }
             .background(theme.surface.ignoresSafeArea())
         }
@@ -137,6 +216,11 @@ struct MainShellView: View {
         .onChange(of: library.songs.count) { _ in
             playback.restoreSavedQueueIfNeeded(using: library)
         }
+        .onChange(of: prefs.songSortOrder) { _ in library.rebuildDerivedCollections() }
+        .onChange(of: prefs.albumSortOrder) { _ in library.rebuildDerivedCollections() }
+        .onChange(of: prefs.artistSortOrder) { _ in library.rebuildDerivedCollections() }
+        .onChange(of: prefs.playlistSortOrder) { _ in library.rebuildDerivedCollections() }
+        .onChange(of: prefs.albumArtistsOnly) { _ in library.rebuildDerivedCollections() }
         .sheet(isPresented: $showingSettingsSheet) {
             Milestone1QuickSettingsSheet(theme: theme)
                 .environmentObject(prefs)
@@ -145,27 +229,58 @@ struct MainShellView: View {
                 .environmentObject(l10n)
         }
         .sheet(isPresented: $showingSearchSheet) {
-            Milestone1QuickSearchSheet(theme: theme)
-                .environmentObject(library)
+            SearchView(
+                theme: theme,
+                menuActions: songMenuActions,
+                onSelectAlbum: { navStack.append(.album($0)) },
+                onSelectArtist: { navStack.append(.artist($0)) },
+                onSelectPlaylist: { navStack.append(.playlist($0.id)) },
+                onSelectGenre: { navStack.append(.genre($0)) },
+                onDismiss: { showingSearchSheet = false }
+            )
+            .environmentObject(library)
+            .environmentObject(playback)
+            .environmentObject(l10n)
+        }
+        .sheet(isPresented: $showingQueueSheet) {
+            QueueView(theme: theme)
                 .environmentObject(playback)
                 .environmentObject(l10n)
         }
-        .sheet(isPresented: $showingQueueSheet) {
-            Milestone1QuickQueueSheet(theme: theme)
-                .environmentObject(playback)
+        .sheet(isPresented: $showingCreatePlaylist) {
+            CreatePlaylistDialog(theme: theme)
+                .environmentObject(library)
+                .environmentObject(l10n)
+        }
+        .sheet(isPresented: $showingImportPlaylist) {
+            ImportPlaylistDialog(theme: theme)
+                .environmentObject(library)
+                .environmentObject(l10n)
+        }
+        .sheet(isPresented: Binding(get: { songsForAddToPlaylist != nil }, set: { if !$0 { songsForAddToPlaylist = nil } })) {
+            if let songs = songsForAddToPlaylist {
+                AddToPlaylistDialog(songs: songs, theme: theme)
+                    .environmentObject(library)
+                    .environmentObject(l10n)
+            }
+        }
+        .sheet(item: $detailSong) { s in
+            SongDetailDialog(song: s, theme: theme)
+                .environmentObject(l10n)
+        }
+        .sheet(item: $shareSong) { s in
+            SongShareDialog(song: s, theme: theme)
                 .environmentObject(l10n)
         }
     }
 
-    // MARK: - Top App Bar (`TopAppBarLayout`: Simple Centered vs Collapsing)
+    // MARK: - Top App Bar (Simple / Collapsing + Per-Tab Sort/Grid/Actions Menu)
 
     private var topAppBar: some View {
-        HStack(spacing: 12) {
-            Button {
-                showingSearchSheet = true
-            } label: {
+        HStack(spacing: 8) {
+            Button { showingSearchSheet = true } label: {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 20, weight: .medium))
+                    .font(.system(size: 19, weight: .medium))
                     .foregroundColor(theme.textPrimary)
                     .frame(width: 44, height: 44)
             }
@@ -174,27 +289,223 @@ struct MainShellView: View {
             Spacer()
 
             Text(selectedTab == .home ? l10n.string("app_name") : l10n.string(selectedTab.titleKey))
-                .font(CustomFontManager.shared.font(size: 20, weight: .bold))
+                .font(CustomFontManager.shared.font(size: prefs.appBarMode == .collapsing ? 24 : 20, weight: .bold))
                 .foregroundColor(theme.textPrimary)
 
             Spacer()
 
-            Button {
-                showingSettingsSheet = true
-            } label: {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 20, weight: .medium))
-                    .foregroundColor(theme.textPrimary)
-                    .frame(width: 44, height: 44)
+            if selectedTab == .home || selectedTab == .genres {
+                Button { showingSettingsSheet = true } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 19, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Menu {
+                    tabOverflowMenuContent
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .rotationEffect(.degrees(90))
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                        .frame(width: 44, height: 44)
+                }
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 8)
-        .frame(height: 52)
+        .frame(height: prefs.appBarMode == .collapsing ? 64 : 52)
         .background(theme.surface)
     }
 
-    // MARK: - Bottom Navigation Bar (`TintedBottomNavigationView`)
+    @ViewBuilder
+    private var tabOverflowMenuContent: some View {
+        switch selectedTab {
+        case .songs:
+            Menu(l10n.string("sort_order")) {
+                Picker(l10n.string("sort_order"), selection: $prefs.songSortOrder) {
+                    Text(l10n.string("sort_order_a_z")).tag(SongSortOrder.aToZ)
+                    Text(l10n.string("sort_order_z_a")).tag(SongSortOrder.zToA)
+                    Text(l10n.string("sort_order_artist")).tag(SongSortOrder.artist)
+                    Text(l10n.string("sort_order_album")).tag(SongSortOrder.album)
+                    Text(l10n.string("sort_order_year")).tag(SongSortOrder.year)
+                    Text(l10n.string("sort_order_date")).tag(SongSortOrder.dateAdded)
+                    Text(l10n.string("sort_order_date_modified")).tag(SongSortOrder.dateModified)
+                    Text(l10n.string("sort_order_composer")).tag(SongSortOrder.composer)
+                    Text(l10n.string("album_artist")).tag(SongSortOrder.albumArtist)
+                }
+            }
+            Menu(l10n.string("grid_size")) {
+                Picker(l10n.string("grid_size"), selection: $prefs.songGridSize) {
+                    ForEach(1...4, id: \.self) { n in Text("\(n)").tag(n) }
+                }
+            }
+            Menu(l10n.string("grid_style_label", fallback: "Grid style")) {
+                Picker("Grid Style", selection: $prefs.songGridStyle) {
+                    ForEach(GridStyle.allCases) { st in
+                        Text(l10n.string(st.titleKey, fallback: "\(st)")).tag(st)
+                    }
+                }
+            }
+        case .albums:
+            Menu(l10n.string("sort_order")) {
+                Picker(l10n.string("sort_order"), selection: $prefs.albumSortOrder) {
+                    Text(l10n.string("sort_order_a_z")).tag(AlbumSortOrder.aToZ)
+                    Text(l10n.string("sort_order_z_a")).tag(AlbumSortOrder.zToA)
+                    Text(l10n.string("album_artist")).tag(AlbumSortOrder.artist)
+                    Text(l10n.string("sort_order_year")).tag(AlbumSortOrder.year)
+                    Text(l10n.string("sort_order_num_songs")).tag(AlbumSortOrder.numberOfSongs)
+                }
+            }
+            Menu(l10n.string("grid_size")) {
+                Picker(l10n.string("grid_size"), selection: $prefs.albumGridSize) {
+                    ForEach(1...4, id: \.self) { n in Text("\(n)").tag(n) }
+                }
+            }
+            Menu(l10n.string("grid_style_label", fallback: "Grid style")) {
+                Picker("Grid Style", selection: $prefs.albumGridStyle) {
+                    ForEach(GridStyle.allCases) { st in
+                        Text(l10n.string(st.titleKey, fallback: "\(st)")).tag(st)
+                    }
+                }
+            }
+        case .artists:
+            Menu(l10n.string("sort_order")) {
+                Picker(l10n.string("sort_order"), selection: $prefs.artistSortOrder) {
+                    Text(l10n.string("sort_order_a_z")).tag(ArtistSortOrder.aToZ)
+                    Text(l10n.string("sort_order_z_a")).tag(ArtistSortOrder.zToA)
+                }
+            }
+            Button {
+                prefs.albumArtistsOnly.toggle()
+            } label: {
+                Label(l10n.string("album_artist"), systemImage: prefs.albumArtistsOnly ? "checkmark.circle.fill" : "circle")
+            }
+            Menu(l10n.string("grid_size")) {
+                Picker(l10n.string("grid_size"), selection: $prefs.artistGridSize) {
+                    ForEach(1...4, id: \.self) { n in Text("\(n)").tag(n) }
+                }
+            }
+            Menu(l10n.string("grid_style_label", fallback: "Grid style")) {
+                Picker("Grid Style", selection: $prefs.artistGridStyle) {
+                    ForEach(GridStyle.allCases) { st in
+                        Text(l10n.string(st.titleKey, fallback: "\(st)")).tag(st)
+                    }
+                }
+            }
+        case .playlists:
+            Button { showingCreatePlaylist = true } label: { Label(l10n.string("new_playlist_title"), systemImage: "plus") }
+            Button { showingImportPlaylist = true } label: { Label(l10n.string("import_playlist"), systemImage: "square.and.arrow.down") }
+            Menu(l10n.string("sort_order")) {
+                Picker(l10n.string("sort_order"), selection: $prefs.playlistSortOrder) {
+                    Text(l10n.string("sort_order_a_z")).tag(PlaylistSortOrder.aToZ)
+                    Text(l10n.string("sort_order_z_a")).tag(PlaylistSortOrder.zToA)
+                    Text(l10n.string("sort_order_num_songs")).tag(PlaylistSortOrder.songCountAsc)
+                    Text(l10n.string("sort_order_num_songs_desc")).tag(PlaylistSortOrder.songCountDesc)
+                }
+            }
+        case .folders:
+            Button { library.rescan() } label: { Label(l10n.string("rescan_library"), systemImage: "arrow.clockwise") }
+        default:
+            EmptyView()
+        }
+        Divider()
+        Button { showingSettingsSheet = true } label: {
+            Label(l10n.string("action_settings"), systemImage: "gearshape")
+        }
+    }
+
+    // MARK: - Active Tab View
+
+    @ViewBuilder
+    private var activeTabBody: some View {
+        switch selectedTab {
+        case .home:
+            HomeView(
+                theme: theme,
+                onNavigateAlbum: { navStack.append(.album($0)) },
+                onNavigateArtist: { navStack.append(.artist($0)) },
+                onNavigateDetailList: { navStack.append(.detailList($0)) }
+            )
+        case .songs:
+            SongsView(theme: theme, menuActions: songMenuActions)
+        case .albums:
+            AlbumsView(theme: theme, onSelectAlbum: { navStack.append(.album($0)) })
+        case .artists:
+            ArtistsView(theme: theme, onSelectArtist: { navStack.append(.artist($0)) })
+        case .playlists:
+            PlaylistsView(
+                theme: theme,
+                onSelectPlaylist: { navStack.append(.playlist($0.id)) },
+                onNewPlaylist: { showingCreatePlaylist = true },
+                onImportPlaylist: { showingImportPlaylist = true }
+            )
+        case .genres:
+            GenresView(theme: theme, onSelectGenre: { navStack.append(.genre($0)) })
+        case .folders:
+            FoldersView(theme: theme, menuActions: songMenuActions)
+        case .search:
+            SearchView(
+                theme: theme,
+                menuActions: songMenuActions,
+                onSelectAlbum: { navStack.append(.album($0)) },
+                onSelectArtist: { navStack.append(.artist($0)) },
+                onSelectPlaylist: { navStack.append(.playlist($0.id)) },
+                onSelectGenre: { navStack.append(.genre($0)) }
+            )
+        }
+    }
+
+    // MARK: - Detail Route Stack
+
+    @ViewBuilder
+    private func detailRouteView(_ route: MainNavigationRoute) -> some View {
+        switch route {
+        case .album(let album):
+            AlbumDetailsView(
+                album: album,
+                theme: theme,
+                menuActions: songMenuActions,
+                onSelectArtist: { navStack.append(.artist($0)) },
+                onSelectAlbum: { navStack.append(.album($0)) },
+                onBack: { _ = navStack.popLast() }
+            )
+        case .artist(let artist):
+            ArtistDetailsView(
+                artist: artist,
+                theme: theme,
+                menuActions: songMenuActions,
+                onSelectAlbum: { navStack.append(.album($0)) },
+                onBack: { _ = navStack.popLast() }
+            )
+        case .playlist(let pid):
+            PlaylistDetailsView(
+                playlistId: pid,
+                theme: theme,
+                menuActions: songMenuActions,
+                onBack: { _ = navStack.popLast() }
+            )
+        case .genre(let genre):
+            GenreDetailsView(
+                genre: genre,
+                theme: theme,
+                menuActions: songMenuActions,
+                onBack: { _ = navStack.popLast() }
+            )
+        case .detailList(let type):
+            DetailListView(
+                type: type,
+                theme: theme,
+                menuActions: songMenuActions,
+                onSelectAlbum: { navStack.append(.album($0)) },
+                onSelectArtist: { navStack.append(.artist($0)) },
+                onBack: { _ = navStack.popLast() }
+            )
+        }
+    }
+
+    // MARK: - Bottom Navigation Bar
 
     private var bottomNavigationBar: some View {
         HStack(spacing: 0) {
@@ -243,78 +554,17 @@ struct MainShellView: View {
         }
     }
 
-    // MARK: - Active Tab Content (Milestone 1 Foundation — expanded in Milestone 2)
-
-    @ViewBuilder
-    private var activeTabBody: some View {
-        if library.isScanning && library.songs.isEmpty {
-            VStack(spacing: 12) {
-                ProgressView().tint(theme.accent)
-                Text(l10n.string("rescan_library"))
-                    .font(CustomFontManager.shared.font(size: 14))
-                    .foregroundColor(theme.textSecondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if library.songs.isEmpty {
-            VStack(spacing: 12) {
-                Text("¯\\_(ツ)_/¯")
-                    .font(CustomFontManager.shared.font(size: 32, weight: .medium))
-                    .foregroundColor(theme.textSecondary)
-                Text(l10n.string("empty"))
-                    .font(CustomFontManager.shared.font(size: 20, weight: .semibold))
-                    .foregroundColor(theme.textPrimary)
-                Text(l10n.string("open_documents_hint"))
-                    .font(CustomFontManager.shared.font(size: 14))
-                    .foregroundColor(theme.textSecondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 32)
-                MetroOutlinedActionButton(
-                    title: l10n.string("rescan_library"),
-                    iconName: "arrow.clockwise",
-                    accentColor: theme.accent,
-                    isGranted: false
-                ) {
-                    library.rescan()
-                }
-                .frame(maxWidth: 240)
-                .padding(.top, 8)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            ScrollView {
-                LazyVStack(spacing: 4) {
-                    ForEach(Array(library.songs.enumerated()), id: \.element.id) { idx, song in
-                        Button {
-                            playback.openQueue(library.songs, startIndex: idx, autoPlay: true)
-                        } label: {
-                            HStack(spacing: 14) {
-                                SongArtworkView(song: song, cornerRadius: 8, size: CGSize(width: 120, height: 120))
-                                    .frame(width: 45, height: 45)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(song.title)
-                                        .font(CustomFontManager.shared.font(size: 14, weight: .medium))
-                                        .foregroundColor(playback.currentSong?.id == song.id ? theme.accent : theme.textPrimary)
-                                        .lineLimit(1)
-                                    Text("\(song.artistName) • \(TimeFormatter.formatMs(song.durationMs))")
-                                        .font(CustomFontManager.shared.font(size: 12))
-                                        .foregroundColor(theme.textSecondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
+    private func showToast(_ text: String) {
+        withAnimation { toastMessage = text }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+            withAnimation {
+                if toastMessage == text { toastMessage = nil }
             }
         }
     }
 }
 
-/// Milestone 1 Now Playing View (full 21-theme engine arrives in Milestone 3).
+/// Milestone 1-2 Now Playing placeholder (replaced by full 21-theme PlayerContainerView in Milestone 3).
 struct PlayerShellPlaceholderView: View {
     @EnvironmentObject var playback: PlaybackController
     @EnvironmentObject var prefs: PreferencesStore
@@ -380,9 +630,7 @@ struct PlayerShellPlaceholderView: View {
                         inactiveColor: theme.accent.opacity(0.24)
                     ) { editing in
                         isSeeking = editing
-                        if !editing {
-                            playback.seek(toMs: Int64(sliderValue))
-                        }
+                        if !editing { playback.seek(toMs: Int64(sliderValue)) }
                     }
                     Text(TimeFormatter.formatMs(playback.durationMs))
                         .font(CustomFontManager.shared.font(size: 12))
@@ -471,95 +719,6 @@ struct Milestone1QuickSettingsSheet: View {
                 }
             }
             .navigationTitle(l10n.string("action_settings"))
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button(l10n.string("close")) { presentationMode.wrappedValue.dismiss() }
-                }
-            }
-        }
-    }
-}
-
-struct Milestone1QuickSearchSheet: View {
-    @EnvironmentObject var library: LibraryStore
-    @EnvironmentObject var playback: PlaybackController
-    @EnvironmentObject var l10n: LocalizationManager
-    @Environment(\.presentationMode) var presentationMode
-    let theme: MetroThemeColors
-    @State private var query = ""
-
-    private var results: [Song] {
-        guard !query.trimmingCharacters(in: .whitespaces).isEmpty else { return [] }
-        return library.songs.filter {
-            VietnameseSearchEngine.matches(candidate: $0.title, query: query) ||
-            VietnameseSearchEngine.matches(candidate: $0.artistName, query: query) ||
-            VietnameseSearchEngine.matches(candidate: $0.albumName, query: query)
-        }
-    }
-
-    var body: some View {
-        NavigationView {
-            VStack {
-                TextField(l10n.string("action_search"), text: $query)
-                    .textFieldStyle(.roundedBorder)
-                    .padding()
-                List(results) { song in
-                    Button {
-                        playback.playNext([song])
-                        playback.playNextTrack()
-                        presentationMode.wrappedValue.dismiss()
-                    } label: {
-                        VStack(alignment: .leading) {
-                            Text(song.title).foregroundColor(.primary)
-                            Text(song.artistName).font(.caption).foregroundColor(.secondary)
-                        }
-                    }
-                }
-            }
-            .navigationTitle(l10n.string("action_search"))
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button(l10n.string("close")) { presentationMode.wrappedValue.dismiss() }
-                }
-            }
-        }
-    }
-}
-
-struct Milestone1QuickQueueSheet: View {
-    @EnvironmentObject var playback: PlaybackController
-    @EnvironmentObject var l10n: LocalizationManager
-    @Environment(\.presentationMode) var presentationMode
-    let theme: MetroThemeColors
-
-    var body: some View {
-        NavigationView {
-            List {
-                ForEach(Array(playback.playingQueue.enumerated()), id: \.offset) { idx, song in
-                    Button {
-                        playback.playSong(at: idx)
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading) {
-                                Text(song.title)
-                                    .foregroundColor(idx == playback.currentIndex ? theme.accent : .primary)
-                                Text(song.artistName)
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                            Spacer()
-                        }
-                        .opacity(idx <= playback.currentIndex ? 0.55 : 1.0)
-                    }
-                }
-                .onMove { playback.moveSong(from: $0, to: $1) }
-                .onDelete { offsets in
-                    for idx in offsets.sorted(by: >) {
-                        playback.removeSong(at: idx)
-                    }
-                }
-            }
-            .navigationTitle(l10n.string("playing_queue"))
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button(l10n.string("close")) { presentationMode.wrappedValue.dismiss() }
