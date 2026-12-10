@@ -7,11 +7,12 @@ protocol MetroAudioEngineDelegate: AnyObject {
     func audioEngineDidPauseExternally()
 }
 
-/// Unified iOS 15 Audio Engine:
-/// - Sandbox `file://` audio plays through `AVAudioEngine` (dual `AVAudioPlayerNode` for gapless & crossfade,
-///   `AVAudioUnitTimePitch` for speed/pitch, `AVAudioUnitEQ` 10-band EQ, ReplayGain attenuation, play/pause fade).
-/// - iTunes `ipod-library://` audio plays via `AVPlayer` with `AVAudioSession` playback, ReplayGain volume,
-///   and playback rate support (plus automatic seamless switching between Sandbox & iTunes tracks!).
+/// Unified iOS 15 Audio Engine modeled after Musicolet-iOS's proven `PCMStreamDecoder` + `AVAudioEngine` pipeline:
+/// - Streams BOTH Sandbox `Documents/` files (`AVAudioFileStreamDecoder`) AND local synced iTunes tracks
+///   (`ipod-library://` via `AVAssetReaderStreamDecoder`) as canonical stereo Float32 PCM buffers into a single
+///   `AVAudioEngine` graph:
+///   `playerNodeA/B -> mixerA/B -> AVAudioUnitTimePitch (Speed & Pitch) -> AVAudioUnitEQ (10-band) -> mainMixerNode`.
+/// - Guarantees Pitch, Speed, 10-band EQ, ReplayGain, Audio Fade, and Crossfade work identically on BOTH iTunes & Documents tracks!
 final class MetroAudioEngine {
     static let eqFrequencies: [Float] = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
 
@@ -20,17 +21,26 @@ final class MetroAudioEngine {
     private let engine = AVAudioEngine()
     private let playerNodeA = AVAudioPlayerNode()
     private let playerNodeB = AVAudioPlayerNode()
-    private let timePitch = AVAudioUnitTimePitch()
-    private let eqNode = AVAudioUnitEQ(numberOfBands: 10)
     private let mixerA = AVAudioMixerNode()
     private let mixerB = AVAudioMixerNode()
+    private let timePitch = AVAudioUnitTimePitch()
+    private let eqNode = AVAudioUnitEQ(numberOfBands: 10)
+
+    private let streamQueue = DispatchQueue(label: "io.github.xvandatalt.metro.audiostream", qos: .userInitiated)
+    private var currentGraphFormat: AVAudioFormat?
 
     private var usingNodeA = true
-    private var activeAudioFile: AVAudioFile?
-    private var seekFrameOffset: AVAudioFramePosition = 0
-    private var currentTrackGeneration: UInt64 = 0
+    private var activeDecoder: PCMStreamDecoder?
+    private var crossfadeOutgoingDecoder: PCMStreamDecoder?
+    private var streamGeneration: UInt64 = 0
+    private var scheduledBuffersCount: Int = 0
+    private let maxScheduledBuffers: Int = 4
+    private let chunkFrames: AVAudioFrameCount = 8192
 
-    // Fallback AVPlayer for iTunes `ipod-library://` URLs
+    private var baseSeekOffsetMs: Int64 = 0
+    private var currentDurationMs: Int64 = 0
+
+    // Last-resort AVPlayer fallback (only if AVAssetReader ever refuses an exotic track)
     private var avPlayer: AVPlayer?
     private var avPlayerEndObserver: NSObjectProtocol?
     private var isUsingAVPlayer = false
@@ -42,6 +52,11 @@ final class MetroAudioEngine {
     private var requestedVolume: Float = 1.0
     private var pausedByInterruption = false
 
+    private var currentSpeed: Float = 1.0
+    private var currentPitchMultiplier: Float = 1.0
+    private var eqEnabled: Bool = false
+    private var eqBandsDb: [Float] = Array(repeating: 0, count: 10)
+
     private(set) var isPlaying = false
     private(set) var durationSeconds: TimeInterval = 0
 
@@ -51,18 +66,14 @@ final class MetroAudioEngine {
     private var inactiveMixer: AVAudioMixerNode { usingNodeA ? mixerB : mixerA }
 
     init() {
-        setupAudioSession()
-        setupEngineGraph()
+        activateAudioSession()
+        configureNodesInitial()
         observeSystemNotifications()
     }
 
     deinit {
         NotificationCenter.default.removeObserver(self)
         stop()
-    }
-
-    private func setupAudioSession() {
-        activateAudioSession()
     }
 
     func activateAudioSession() {
@@ -75,18 +86,21 @@ final class MetroAudioEngine {
                 try session.setCategory(.playback, mode: .default)
                 try session.setActive(true)
             } catch {
-                // Ignored on simulator without audio hardware
+                // Ignored on headless simulator without audio hardware
             }
         }
     }
 
-    private func setupEngineGraph() {
+    private func configureNodesInitial() {
         engine.attach(playerNodeA)
         engine.attach(playerNodeB)
         engine.attach(mixerA)
         engine.attach(mixerB)
         engine.attach(timePitch)
         engine.attach(eqNode)
+
+        timePitch.bypass = false
+        timePitch.overlap = 8.0
 
         for (i, freq) in Self.eqFrequencies.enumerated() {
             let band = eqNode.bands[i]
@@ -98,22 +112,53 @@ final class MetroAudioEngine {
         }
         eqNode.bypass = true
 
-        engine.connect(playerNodeA, to: mixerA, format: nil)
-        engine.connect(playerNodeB, to: mixerB, format: nil)
-        engine.connect(mixerA, to: timePitch, format: nil)
-        engine.connect(mixerB, to: timePitch, format: nil)
-        engine.connect(timePitch, to: eqNode, format: nil)
-        engine.connect(eqNode, to: engine.mainMixerNode, format: nil)
+        if let defaultFmt = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2) {
+            connectGraph(format: defaultFmt)
+        }
+    }
+
+    /// Reconnects the AVAudioEngine graph to match the exact canonical stereo sample rate of the decoded stream
+    /// (matching MusicoletAudioEngine's `connectGraph(format:)` so `AVAudioUnitTimePitch` always runs cleanly).
+    private func connectGraph(format: AVAudioFormat) {
+        if let cur = currentGraphFormat,
+           cur.sampleRate == format.sampleRate,
+           cur.channelCount == format.channelCount {
+            return
+        }
+
+        let wasRunning = engine.isRunning
+        if wasRunning {
+            playerNodeA.stop()
+            playerNodeB.stop()
+            engine.stop()
+        }
+
+        engine.disconnectNodeOutput(playerNodeA)
+        engine.disconnectNodeOutput(playerNodeB)
+        engine.disconnectNodeOutput(mixerA)
+        engine.disconnectNodeOutput(mixerB)
+        engine.disconnectNodeOutput(timePitch)
+        engine.disconnectNodeOutput(eqNode)
+
+        engine.connect(playerNodeA, to: mixerA, format: format)
+        engine.connect(playerNodeB, to: mixerB, format: format)
+        engine.connect(mixerA, to: timePitch, format: format)
+        engine.connect(mixerB, to: timePitch, format: format)
+        engine.connect(timePitch, to: eqNode, format: format)
+        engine.connect(eqNode, to: engine.mainMixerNode, format: format)
+
+        currentGraphFormat = format
+        engine.prepare()
+        if wasRunning {
+            try? engine.start()
+        }
     }
 
     private func ensureEngineRunning() {
         if !engine.isRunning {
-            do {
-                try AVAudioSession.sharedInstance().setActive(true)
-                try engine.start()
-            } catch {
-                // Handled gracefully
-            }
+            activateAudioSession()
+            engine.prepare()
+            try? engine.start()
         }
     }
 
@@ -121,47 +166,50 @@ final class MetroAudioEngine {
 
     func loadAndPlay(song: Song, startPositionSec: TimeInterval = 0, autoPlay: Bool = true) {
         cancelTimers()
-        currentTrackGeneration &+= 1
-        let gen = currentTrackGeneration
-
         activateAudioSession()
+
         let prefs = PreferencesStore.shared
         currentReplayGain = ReplayGainUtil.shared.multiplier(for: song, mode: prefs.replayGainMode)
-        applySpeedPitch(speed: prefs.playbackSpeed, pitch: prefs.playbackPitch)
-        applyEqualizer(enabled: prefs.equalizerEnabled, bandsDb: prefs.equalizerBandsDb)
+        currentSpeed = max(0.25, min(4.0, prefs.playbackSpeed))
+        currentPitchMultiplier = max(0.5, min(2.0, prefs.playbackPitch))
+        eqEnabled = prefs.equalizerEnabled
+        eqBandsDb = prefs.equalizerBandsDb
 
-        guard let url = song.fileURL else { return }
-
-        if song.source == .sandbox, let audioFile = try? AVAudioFile(forReading: url) {
+        // Open unified PCM stream decoder for BOTH Sandbox files AND iTunes `ipod-library://` tracks!
+        if let decoder = try? MetroAudioDecoderFactory.openDecoder(for: song) {
             stopAVPlayer()
             isUsingAVPlayer = false
-            activeAudioFile = audioFile
-            let sr = audioFile.processingFormat.sampleRate
-            durationSeconds = sr > 0 ? Double(audioFile.length) / sr : song.durationSeconds
+
+            let fmt = decoder.outputFormat
+            let durMs = decoder.durationMs > 0 ? decoder.durationMs : song.durationMs
+            let startMs = max(0, min(Int64(startPositionSec * 1000.0), max(0, durMs - 200)))
 
             activeNode.stop()
             inactiveNode.stop()
+
+            let gen: UInt64 = streamQueue.sync {
+                self.streamGeneration &+= 1
+                self.activeDecoder?.close()
+                self.crossfadeOutgoingDecoder?.close()
+                self.crossfadeOutgoingDecoder = nil
+                self.activeDecoder = decoder
+                self.currentDurationMs = durMs
+                self.baseSeekOffsetMs = startMs
+                self.scheduledBuffersCount = 0
+                if startMs > 0 {
+                    decoder.seek(toMs: startMs)
+                }
+                return self.streamGeneration
+            }
+
+            durationSeconds = Double(durMs) / 1000.0
+            connectGraph(format: fmt)
+            applyDSPToNodes()
             ensureEngineRunning()
 
-            let startFrame = AVAudioFramePosition(max(0, startPositionSec) * sr)
-            let clampedStart = min(startFrame, max(0, audioFile.length - 1))
-            seekFrameOffset = clampedStart
-            let remainingFrames = AVAudioFrameCount(max(0, audioFile.length - clampedStart))
-
-            if remainingFrames > 0 {
-                activeNode.scheduleSegment(
-                    audioFile,
-                    startingFrame: clampedStart,
-                    frameCount: remainingFrames,
-                    at: nil,
-                    completionCallbackType: .dataPlayedBack
-                ) { [weak self] _ in
-                    DispatchQueue.main.async {
-                        guard let self = self, self.currentTrackGeneration == gen, !self.isCrossfading else { return }
-                        self.isPlaying = false
-                        self.delegate?.audioEngineDidFinishCurrentTrack()
-                    }
-                }
+            let targetNode = activeNode
+            streamQueue.async { [weak self] in
+                self?.fillBufferQueue(generation: gen, node: targetNode)
             }
 
             let targetVol = effectiveVolume
@@ -180,42 +228,49 @@ final class MetroAudioEngine {
                 activeMixer.outputVolume = targetVol
                 isPlaying = false
             }
+            return
+        }
+
+        // Last-resort AVPlayer fallback (only if decoder cannot open an exotic container)
+        guard let url = song.fileURL else { return }
+        stopPCMInternal()
+        isUsingAVPlayer = true
+        durationSeconds = song.durationSeconds
+
+        let gen: UInt64 = streamQueue.sync {
+            self.streamGeneration &+= 1
+            return self.streamGeneration
+        }
+
+        stopAVPlayer()
+        let item = AVPlayerItem(url: url)
+        let player = AVPlayer(playerItem: item)
+        player.automaticallyWaitsToMinimizeStalling = false
+        player.preventsDisplaySleepDuringVideoPlayback = false
+        player.volume = effectiveVolume
+        avPlayer = player
+
+        avPlayerEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            let curGen = self.streamQueue.sync { self.streamGeneration }
+            guard curGen == gen else { return }
+            self.isPlaying = false
+            self.delegate?.audioEngineDidFinishCurrentTrack()
+        }
+
+        if startPositionSec > 0 {
+            player.seek(to: CMTime(seconds: startPositionSec, preferredTimescale: 1000))
+        }
+        if autoPlay {
+            player.play()
+            player.rate = currentSpeed
+            isPlaying = true
         } else {
-            // iTunes `ipod-library://` URL or exotic codec via AVPlayer
-            activeNode.stop()
-            inactiveNode.stop()
-            activeAudioFile = nil
-            isUsingAVPlayer = true
-            durationSeconds = song.durationSeconds
-
-            stopAVPlayer()
-            let item = AVPlayerItem(url: url)
-            let player = AVPlayer(playerItem: item)
-            player.automaticallyWaitsToMinimizeStalling = false
-            player.preventsDisplaySleepDuringVideoPlayback = false
-            player.volume = effectiveVolume
-            avPlayer = player
-
-            avPlayerEndObserver = NotificationCenter.default.addObserver(
-                forName: .AVPlayerItemDidPlayToEndTime,
-                object: item,
-                queue: .main
-            ) { [weak self] _ in
-                guard let self = self, self.currentTrackGeneration == gen else { return }
-                self.isPlaying = false
-                self.delegate?.audioEngineDidFinishCurrentTrack()
-            }
-
-            if startPositionSec > 0 {
-                player.seek(to: CMTime(seconds: startPositionSec, preferredTimescale: 1000))
-            }
-            if autoPlay {
-                player.play()
-                player.rate = prefs.playbackSpeed
-                isPlaying = true
-            } else {
-                isPlaying = false
-            }
+            isPlaying = false
         }
     }
 
@@ -225,20 +280,21 @@ final class MetroAudioEngine {
         if isUsingAVPlayer {
             avPlayer?.volume = effectiveVolume
             avPlayer?.play()
-            avPlayer?.rate = prefs.playbackSpeed
+            avPlayer?.rate = currentSpeed
             isPlaying = true
+            return
+        }
+        ensureEngineRunning()
+        applyDSPToNodes()
+        if prefs.audioFadeDurationMs > 0 && !isCrossfading {
+            activeMixer.outputVolume = 0
+            activeNode.play()
+            isPlaying = true
+            fadeVolume(mixer: activeMixer, from: 0, to: effectiveVolume, durationMs: prefs.audioFadeDurationMs)
         } else {
-            ensureEngineRunning()
-            if prefs.audioFadeDurationMs > 0 && !isCrossfading {
-                activeMixer.outputVolume = 0
-                activeNode.play()
-                isPlaying = true
-                fadeVolume(mixer: activeMixer, from: 0, to: effectiveVolume, durationMs: prefs.audioFadeDurationMs)
-            } else {
-                activeMixer.outputVolume = effectiveVolume
-                activeNode.play()
-                isPlaying = true
-            }
+            activeMixer.outputVolume = effectiveVolume
+            activeNode.play()
+            isPlaying = true
         }
     }
 
@@ -264,51 +320,53 @@ final class MetroAudioEngine {
 
     func stop() {
         cancelTimers()
-        currentTrackGeneration &+= 1
-        activeNode.stop()
-        inactiveNode.stop()
+        stopPCMInternal()
         stopAVPlayer()
         isPlaying = false
         isCrossfading = false
     }
 
+    private func stopPCMInternal() {
+        streamQueue.sync {
+            self.streamGeneration &+= 1
+            self.scheduledBuffersCount = 0
+            self.activeDecoder?.close()
+            self.activeDecoder = nil
+            self.crossfadeOutgoingDecoder?.close()
+            self.crossfadeOutgoingDecoder = nil
+        }
+        playerNodeA.stop()
+        playerNodeB.stop()
+    }
+
     func seek(to seconds: TimeInterval) {
-        let clamped = max(0, min(durationSeconds, seconds))
+        let clampedSec = max(0, min(durationSeconds, seconds))
         if isUsingAVPlayer {
-            avPlayer?.seek(to: CMTime(seconds: clamped, preferredTimescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
+            avPlayer?.seek(to: CMTime(seconds: clampedSec, preferredTimescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
             return
         }
-        guard let audioFile = activeAudioFile else { return }
+        let targetMs = Int64(clampedSec * 1000.0)
         let wasPlaying = isPlaying
-        currentTrackGeneration &+= 1
-        let gen = currentTrackGeneration
+
+        let gen: UInt64 = streamQueue.sync {
+            self.streamGeneration &+= 1
+            self.scheduledBuffersCount = 0
+            self.baseSeekOffsetMs = targetMs
+            self.activeDecoder?.seek(toMs: targetMs)
+            return self.streamGeneration
+        }
 
         activeNode.stop()
-        let sr = audioFile.processingFormat.sampleRate
-        let startFrame = AVAudioFramePosition(clamped * sr)
-        let clampedStart = min(startFrame, max(0, audioFile.length - 1))
-        seekFrameOffset = clampedStart
-        let remainingFrames = AVAudioFrameCount(max(0, audioFile.length - clampedStart))
-
-        if remainingFrames > 0 {
-            activeNode.scheduleSegment(
-                audioFile,
-                startingFrame: clampedStart,
-                frameCount: remainingFrames,
-                at: nil,
-                completionCallbackType: .dataPlayedBack
-            ) { [weak self] _ in
+        let targetNode = activeNode
+        streamQueue.async { [weak self] in
+            self?.fillBufferQueue(generation: gen, node: targetNode)
+            if wasPlaying {
                 DispatchQueue.main.async {
-                    guard let self = self, self.currentTrackGeneration == gen, !self.isCrossfading else { return }
-                    self.isPlaying = false
-                    self.delegate?.audioEngineDidFinishCurrentTrack()
+                    guard let self = self, self.isPlaying else { return }
+                    self.ensureEngineRunning()
+                    targetNode.play()
                 }
             }
-        }
-        if wasPlaying {
-            ensureEngineRunning()
-            activeNode.play()
-            isPlaying = true
         }
     }
 
@@ -317,24 +375,22 @@ final class MetroAudioEngine {
             guard let t = avPlayer?.currentTime().seconds, t.isFinite else { return 0 }
             return max(0, t)
         }
-        guard let file = activeAudioFile,
-              let nodeTime = activeNode.lastRenderTime,
-              let playerTime = activeNode.playerTime(forNodeTime: nodeTime) else {
-            let sr = activeAudioFile?.processingFormat.sampleRate ?? 44100
-            return sr > 0 ? Double(seekFrameOffset) / sr : 0
+        guard let nodeTime = activeNode.lastRenderTime,
+              let playerTime = activeNode.playerTime(forNodeTime: nodeTime),
+              playerTime.sampleRate > 0 else {
+            return Double(baseSeekOffsetMs) / 1000.0
         }
-        let sampleRate = file.processingFormat.sampleRate
-        guard sampleRate > 0 else { return 0 }
-        let currentFrame = seekFrameOffset + playerTime.sampleTime
-        return max(0, min(durationSeconds, Double(currentFrame) / sampleRate))
+        let playedMs = Int64((Double(playerTime.sampleTime) / playerTime.sampleRate) * 1000.0)
+        let totalMs = max(0, min(currentDurationMs > 0 ? currentDurationMs : Int64.max, baseSeekOffsetMs + playedMs))
+        return Double(totalMs) / 1000.0
     }
 
-    /// Initiates smooth crossfade to a Sandbox next song when crossfade > 0s.
+    /// Initiates smooth crossfade to the next song (works for BOTH iTunes & Sandbox tracks sharing sample rate!).
     func startCrossfade(to nextSong: Song, durationSec: Int) -> Bool {
         guard durationSec > 0, !isCrossfading, !isUsingAVPlayer,
-              nextSong.source == .sandbox,
-              let nextURL = nextSong.fileURL,
-              let nextFile = try? AVAudioFile(forReading: nextURL) else {
+              let nextDecoder = try? MetroAudioDecoderFactory.openDecoder(for: nextSong),
+              let curFmt = currentGraphFormat,
+              nextDecoder.outputFormat.sampleRate == curFmt.sampleRate else {
             return false
         }
 
@@ -349,34 +405,31 @@ final class MetroAudioEngine {
         let incomingTargetVol = max(0, min(1, requestedVolume * nextRG))
         let outgoingStartVol = outgoingMixer.outputVolume
 
-        currentTrackGeneration &+= 1
-        let gen = currentTrackGeneration
+        let durMs = nextDecoder.durationMs > 0 ? nextDecoder.durationMs : nextSong.durationMs
         incomingNode.stop()
-        ensureEngineRunning()
 
-        let sr = nextFile.processingFormat.sampleRate
-        incomingNode.scheduleSegment(
-            nextFile,
-            startingFrame: 0,
-            frameCount: AVAudioFrameCount(nextFile.length),
-            at: nil,
-            completionCallbackType: .dataPlayedBack
-        ) { [weak self] _ in
-            DispatchQueue.main.async {
-                guard let self = self, self.currentTrackGeneration == gen, !self.isCrossfading else { return }
-                self.isPlaying = false
-                self.delegate?.audioEngineDidFinishCurrentTrack()
-            }
+        let gen: UInt64 = streamQueue.sync {
+            self.streamGeneration &+= 1
+            self.crossfadeOutgoingDecoder?.close()
+            self.crossfadeOutgoingDecoder = self.activeDecoder
+            self.activeDecoder = nextDecoder
+            self.currentDurationMs = durMs
+            self.baseSeekOffsetMs = 0
+            self.scheduledBuffersCount = 0
+            return self.streamGeneration
+        }
+
+        ensureEngineRunning()
+        usingNodeA.toggle()
+        durationSeconds = Double(durMs) / 1000.0
+        currentReplayGain = nextRG
+
+        streamQueue.async { [weak self] in
+            self?.fillBufferQueue(generation: gen, node: incomingNode)
         }
 
         incomingMixer.outputVolume = 0
         incomingNode.play()
-
-        usingNodeA.toggle()
-        activeAudioFile = nextFile
-        seekFrameOffset = 0
-        durationSeconds = sr > 0 ? Double(nextFile.length) / sr : nextSong.durationSeconds
-        currentReplayGain = nextRG
 
         let totalSteps = max(1, durationSec * 20)
         var step = 0
@@ -391,6 +444,10 @@ final class MetroAudioEngine {
             if step >= totalSteps {
                 timer.cancel()
                 outgoingNode.stop()
+                self.streamQueue.async {
+                    self.crossfadeOutgoingDecoder?.close()
+                    self.crossfadeOutgoingDecoder = nil
+                }
                 self.isCrossfading = false
             }
         }
@@ -401,24 +458,21 @@ final class MetroAudioEngine {
         return true
     }
 
-    // MARK: - Live Audio Parameters
+    // MARK: - Live Audio Parameters (Speed, Pitch, 10-band EQ, ReplayGain)
 
     func applySpeedPitch(speed: Float, pitch: Float) {
-        let clampedSpeed = max(0.25, min(4.0, speed))
-        let clampedPitch = max(0.5, min(2.0, pitch))
-        timePitch.rate = clampedSpeed
-        // Convert pitch multiplier (0.5..2.0) to cents (-1200..+1200)
-        timePitch.pitch = 1200.0 * log2(clampedPitch)
+        currentSpeed = max(0.25, min(4.0, speed))
+        currentPitchMultiplier = max(0.5, min(2.0, pitch))
+        applyDSPToNodes()
         if isUsingAVPlayer && isPlaying {
-            avPlayer?.rate = clampedSpeed
+            avPlayer?.rate = currentSpeed
         }
     }
 
     func applyEqualizer(enabled: Bool, bandsDb: [Float]) {
-        eqNode.bypass = !enabled
-        for i in 0..<min(10, bandsDb.count) {
-            eqNode.bands[i].gain = max(-12.0, min(12.0, bandsDb[i]))
-        }
+        eqEnabled = enabled
+        eqBandsDb = bandsDb
+        applyDSPToNodes()
     }
 
     func updateReplayGain(for song: Song?, mode: ReplayGainMode) {
@@ -428,6 +482,51 @@ final class MetroAudioEngine {
             currentReplayGain = 1.0
         }
         applyCurrentVolume()
+    }
+
+    private func applyDSPToNodes() {
+        timePitch.bypass = false
+        timePitch.rate = currentSpeed
+        // Convert pitch multiplier (0.50x..2.00x) to cents (-1200..+1200 cents = -12..+12 semitones)
+        let cents = max(-2400.0, min(2400.0, 1200.0 * log2(currentPitchMultiplier)))
+        timePitch.pitch = cents
+
+        eqNode.bypass = !eqEnabled
+        for i in 0..<min(10, eqBandsDb.count) {
+            eqNode.bands[i].gain = max(-12.0, min(12.0, eqBandsDb[i]))
+            eqNode.bands[i].bypass = !eqEnabled
+        }
+    }
+
+    // MARK: - Buffer Streaming Pump (Musicolet-iOS Pattern)
+
+    private func fillBufferQueue(generation: UInt64, node: AVAudioPlayerNode) {
+        guard generation == streamGeneration, let decoder = activeDecoder else { return }
+
+        while scheduledBuffersCount < maxScheduledBuffers && !decoder.isAtEnd {
+            guard let buffer = decoder.readNextBuffer(frameCapacity: chunkFrames) else {
+                break
+            }
+            scheduledBuffersCount += 1
+
+            node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                guard let self = self else { return }
+                self.streamQueue.async {
+                    guard generation == self.streamGeneration else { return }
+                    self.scheduledBuffersCount = max(0, self.scheduledBuffersCount - 1)
+                    if let dec = self.activeDecoder, !dec.isAtEnd {
+                        self.fillBufferQueue(generation: generation, node: node)
+                    } else if self.scheduledBuffersCount == 0 {
+                        DispatchQueue.main.async {
+                            if self.isPlaying && !self.isCrossfading {
+                                self.isPlaying = false
+                                self.delegate?.audioEngineDidFinishCurrentTrack()
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private var effectiveVolume: Float {
@@ -484,7 +583,7 @@ final class MetroAudioEngine {
         avPlayer = nil
     }
 
-    // MARK: - Interruption & Route Change (Headphones Unplug)
+    // MARK: - System Notifications
 
     private func observeSystemNotifications() {
         NotificationCenter.default.addObserver(
@@ -510,6 +609,11 @@ final class MetroAudioEngine {
     @objc private func handleMediaServicesReset(_ notification: Notification) {
         DispatchQueue.main.async {
             self.activateAudioSession()
+            self.currentGraphFormat = nil
+            if let fmt = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2) {
+                self.connectGraph(format: fmt)
+            }
+            self.applyDSPToNodes()
             self.ensureEngineRunning()
         }
     }

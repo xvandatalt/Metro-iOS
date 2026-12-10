@@ -95,6 +95,14 @@ struct PlaybackSpeedDialog: View {
     let theme: MetroThemeColors
     @State private var speed: Double = 1.0
     @State private var pitch: Double = 1.0
+    @State private var originalSpeed: Float = 1.0
+    @State private var originalPitch: Float = 1.0
+
+    private var semitonesDisplay: String {
+        let st = 12.0 * log2(max(0.5, snapped(pitch)))
+        if abs(st) < 0.05 { return "0.0 st" }
+        return String(format: "%+.1f st", st)
+    }
 
     var body: some View {
         NavigationView {
@@ -118,7 +126,7 @@ struct PlaybackSpeedDialog: View {
                             .font(CustomFontManager.shared.font(size: 15, weight: .semibold))
                             .foregroundColor(theme.textPrimary)
                         Spacer()
-                        Text(String(format: "%.2fx", snapped(pitch)))
+                        Text("\(String(format: "%.2fx", snapped(pitch))) (\(semitonesDisplay))")
                             .font(CustomFontManager.shared.font(size: 15, weight: .bold))
                             .foregroundColor(theme.accent)
                     }
@@ -129,11 +137,10 @@ struct PlaybackSpeedDialog: View {
                     MetroOutlinedActionButton(title: l10n.string("reset_action"), iconName: "arrow.counterclockwise", accentColor: theme.accent, isGranted: false) {
                         speed = 1.0
                         pitch = 1.0
+                        applyLive()
                     }
                     MetroFilledButton(title: l10n.string("save"), backgroundColor: theme.accent, foregroundColor: theme.onAccent) {
-                        prefs.playbackSpeed = Float(snapped(speed))
-                        prefs.playbackPitch = Float(snapped(pitch))
-                        playback.applyAudioSettings()
+                        applyLive()
                         presentationMode.wrappedValue.dismiss()
                     }
                 }
@@ -146,14 +153,29 @@ struct PlaybackSpeedDialog: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button(l10n.string("cancel")) { presentationMode.wrappedValue.dismiss() }
+                    Button(l10n.string("cancel")) {
+                        prefs.playbackSpeed = originalSpeed
+                        prefs.playbackPitch = originalPitch
+                        playback.applyAudioSettings()
+                        presentationMode.wrappedValue.dismiss()
+                    }
                 }
             }
         }
         .onAppear {
+            originalSpeed = prefs.playbackSpeed
+            originalPitch = prefs.playbackPitch
             speed = Double(prefs.playbackSpeed)
             pitch = Double(prefs.playbackPitch)
         }
+        .onChange(of: speed) { _ in applyLive() }
+        .onChange(of: pitch) { _ in applyLive() }
+    }
+
+    private func applyLive() {
+        prefs.playbackSpeed = Float(snapped(speed))
+        prefs.playbackPitch = Float(snapped(pitch))
+        playback.applyAudioSettings()
     }
 
     private func snapped(_ v: Double) -> Double {

@@ -23,8 +23,23 @@ jobs:
           plutil -lint Metro/Resources/en.lproj/InfoPlist.strings
           plutil -lint Metro/Resources/vi.lproj/InfoPlist.strings
 
-      - name: Install XcodeGen & ldid
-        run: brew install xcodegen ldid
+      - name: Install XcodeGen & ldid (Prebuilt Binaries — No Homebrew)
+        run: |
+          mkdir -p "$HOME/.local/bin" "$HOME/.local/share"
+          # Download XcodeGen 2.49.0 universal macOS binary
+          curl -fsSL -o /tmp/xcodegen.zip "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip"
+          unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen_pkg
+          cp -f /tmp/xcodegen_pkg/xcodegen/bin/xcodegen "$HOME/.local/bin/xcodegen"
+          cp -Rf /tmp/xcodegen_pkg/xcodegen/share/xcodegen "$HOME/.local/share/xcodegen"
+          chmod +x "$HOME/.local/bin/xcodegen"
+
+          # Download Procursus ldid macOS x86_64 binary
+          curl -fsSL -o "$HOME/.local/bin/ldid" "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64"
+          chmod +x "$HOME/.local/bin/ldid"
+
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/xcodegen" --version
+          "$HOME/.local/bin/ldid" -? || true
 
       - name: Generate Xcode Project & Verify Info.plist
         run: |
