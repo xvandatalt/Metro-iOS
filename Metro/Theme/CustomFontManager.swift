@@ -72,19 +72,6 @@ final class CustomFontManager: ObservableObject {
         if let psName = customPostScriptName {
             return .custom(psName, size: size)
         }
-        let manropeName: String
-        switch weight {
-        case .ultraLight, .thin: manropeName = "Manrope-ExtraLight"
-        case .light: manropeName = "Manrope-Light"
-        case .medium: manropeName = "Manrope-Medium"
-        case .semibold: manropeName = "Manrope-SemiBold"
-        case .bold: manropeName = "Manrope-Bold"
-        case .heavy, .black: manropeName = "Manrope-ExtraBold"
-        default: manropeName = "Manrope-Regular"
-        }
-        if UIFont(name: manropeName, size: size) != nil {
-            return .custom(manropeName, size: size)
-        }
         return .system(size: size, weight: weight)
     }
 

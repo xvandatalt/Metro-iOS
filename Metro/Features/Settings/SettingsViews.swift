@@ -124,7 +124,7 @@ struct AppearanceSettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(l10n.string("pref_title_custom_font", fallback: "Custom font"))
                                 .foregroundColor(theme.textPrimary)
-                            Text(fontManager.customFontDisplayName.isEmpty ? "Manrope" : fontManager.customFontDisplayName)
+                            Text(fontManager.customFontDisplayName.isEmpty ? l10n.string("system_default") : fontManager.customFontDisplayName)
                                 .font(.caption)
                                 .foregroundColor(theme.textSecondary)
                         }
